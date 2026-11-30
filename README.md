@@ -1,26 +1,27 @@
 # cert-rotator
 
-A production-grade Kubernetes Operator, written in pure Go, for automated rotation of control plane certificates in self-hosted clusters. Deployed as a DaemonSet, it reconciles a `CertRotationConfig` custom resource on each control plane node.
+A Kubernetes operator, written in Go, that automatically renews kubeadm control-plane certificates in self-hosted clusters. It runs as a DaemonSet on control-plane nodes and is configured through a `CertRotationConfig` custom resource.
+
+> **Status: alpha (`v1alpha1`).** The API and behavior may change. Run it with `dryRun: true` first, and read [Limitations](#limitations-and-roadmap) before using it on a cluster you care about.
 
 ## Why cert-rotator?
 
-Kubernetes control plane certificates issued by kubeadm have a default validity of one year. There is no native automated solution for rotating these certificates in self-hosted clusters:
+Control-plane certificates issued by kubeadm are valid for one year by default. When they expire, the API server stops accepting connections. The usual options all leave gaps:
 
-- `kubeadm certs renew` — manual CLI command, no automation
-- `--rotate-certificates` — only covers kubelet certs, not control plane certs
-- `cert-manager` — works with Kubernetes Secrets, not kubeadm PKI on disk
-- Cron scripts — no HA awareness, no rollback, no state management
+- `kubeadm certs renew`: a manual command, with no automation
+- `kubeadm upgrade`: renews certs as a side effect, but only if you upgrade at least once a year
+- `--rotate-certificates`: covers kubelet certs only, not control-plane certs
+- `cert-manager`: manages certs stored as Kubernetes Secrets, not kubeadm's PKI files on disk
+- Cron scripts: no rollback, no health checks, no visibility into status
 
-cert-rotator fills this gap with a purpose-built Go application that owns the complete certificate lifecycle.
+cert-rotator renews these certs in-cluster, with a backup before every change, health checks after it, and automatic rollback if anything fails.
 
 ## How it's deployed
 
-cert-rotator follows the standard Kubernetes Operator pattern:
-
-- A `CertRotationConfig` **CustomResourceDefinition (CRD)** defines the desired rotation policy (threshold days, check interval, backup settings, notifications).
-- A controller-runtime **reconciler** watches this CRD and drives each control plane node toward the desired state.
-- The controller runs as a **DaemonSet** — one pod per control plane node — since each pod only manages certs local to its own node's filesystem. Leader election is intentionally disabled; each pod independently reconciles its own node rather than one pod managing the whole cluster.
-- Status (cert expiry, phase, last renewal, per-node conditions) is written back to the CR's `status` subresource, so cluster state is queryable natively:
+- A **`CertRotationConfig` CRD** defines the rotation policy: threshold, check interval, dry run, paths, health-check tuning and notifications.
+- A **DaemonSet** schedules one pod on each control-plane node, using a `node-role.kubernetes.io/control-plane` node selector and toleration. Each pod mounts its node's `/etc/kubernetes` directories via `hostPath`.
+- Each pod learns its node name from the downward API (`MY_NODE_NAME` ← `spec.nodeName`) and **reconciles only its own node's certificates**. Leader election is disabled by default, because no single pod can reach every node's files.
+- Every pod writes its results to `status.nodes[<node>]` in the CR (cert expiry, phase, backup path, last check, last renewal). Cluster-wide `CertsHealthy`, `RenewalInProgress` and `CriticalFailure` conditions are rolled up from those entries.
 
 ```bash
 kubectl get certrotationconfig
@@ -37,21 +38,20 @@ metadata:
 spec:
   thresholdDays: 30
   checkIntervalHours: 24
-  dryRun: false
+  dryRun: true          # start here; set to false once the dry run looks right
 ```
 
 ## Features
 
-- **Pure Go** — no kubeadm, no external runtime dependencies
-- **Automated detection** — reads cert expiry directly from `/etc/kubernetes/pki/` using `crypto/x509`
-- **Automated renewal** — generates new certs using Go's crypto stdlib, signs with existing CA key material
-- **Pre-renewal cert backup** — file-level backup of all cert and kubeconfig files before any write
-- **Automated full-cluster rollback** — on any failure, all renewed nodes are rolled back in reverse order
-- **HA aware** — one node at a time with health check gates between each node
-- **Crash recovery** — state persisted to `state.json`, resumes in-progress rollback on restart
-- **Airgapped safe** — zero internet dependency, works in fully airgapped environments
-- **Notifications** — SMTP and Slack webhook for all events including P0 critical alerts
-- **Dry run mode** — validate what would happen without executing
+- **No kubeadm dependency.** Reads expiry with `crypto/x509`, generates new keys and signs them with the existing CAs using Go's standard crypto library, copying each cert's SANs and key usages exactly.
+- **Backup before any write.** Certs and kubeconfigs are copied to a timestamped directory, and the backup path is recorded in the CR status before anything is changed.
+- **Per-node automatic rollback.** If a write, static-pod restart or health check fails, the node's backup is restored, its static pods are restarted and its health is checked again.
+- **Fail-safe stop.** If rollback also fails, the node is marked `Critical` and no further attempts are made until the status is cleared manually.
+- **Health checks** with retries against the local etcd (2379), kube-apiserver (6443), kube-controller-manager (10257) and kube-scheduler (10259).
+- **Ordered static-pod restarts** by annotating the manifests: etcd → kube-apiserver → kube-controller-manager → kube-scheduler.
+- **Dry run.** Detects certs and takes a backup, then logs what it would do without writing certs or restarting anything.
+- **Air-gapped friendly.** Talks only to the Kubernetes API and the node's local components.
+- **Requeue jitter.** Each node adds a 0–119 s offset derived from its node name, so the pods don't all reconcile at the same second.
 
 ## Certificates managed
 
@@ -69,69 +69,61 @@ spec:
 | scheduler.conf | ca | kubeconfig |
 | super-admin.conf | ca | kubeconfig |
 
-CA certificates (`ca`, `etcd-ca`, `front-proxy-ca`) are explicitly excluded — 10-year validity, separate rotation procedure required.
+CA certificates (`ca`, `etcd-ca`, `front-proxy-ca`) are deliberately excluded. They're valid for 10 years by default and need a separate rotation procedure.
 
 ## How it works
 
-Reconcile() triggered by controller-runtime — on CR create/update, or on periodic RequeueAfter (default: every 24h, configurable via checkIntervalHours)
-↓
-Read certs from /etc/kubernetes/pki/ via crypto/x509
-↓
-Classify: ok / approaching (≤30d) / expired (urgent)
-↓
-For each control plane node (one at a time):
+Each pod runs this loop for its own node:
 
-Cert backup — copy pki/ and kubeconfigs to timestamped dir
-Persist backup path to state.json
-Generate new RSA 2048 key
-Build x509 template — mirror SANs and key usages exactly
-Sign with correct CA key (etcd-ca / front-proxy-ca / ca)
-Write new cert + key files
-Regenerate kubeconfig files
-Restart static pods: etcd → apiserver → controller-manager → scheduler
-Health check all components
-On failure → rollback all renewed nodes in reverse order
+```text
+Reconcile()  ← CR created/updated, or RequeueAfter (checkIntervalHours + jitter)
+  │
+  ├─ Node in Critical phase? → stop, wait for manual clear
+  │
+  ├─ Detect: read certs from pkiDir / kubeconfigDir via crypto/x509
+  │          classify each as OK / approaching (≤ thresholdDays) / expired
+  │          write expiry info to status.nodes[<node>]
+  │
+  ├─ Nothing to renew → Idle, requeue
+  │
+  └─ Renew:
+       1. Back up pki/ and kubeconfigs → record backupPath in status
+       2. (dryRun → stop here)
+       3. For each cert needing renewal:
+            new key → x509 template mirroring the old cert → sign with the right CA → write
+       4. Restart static pods: etcd → apiserver → controller-manager → scheduler
+       5. Health-check all four components (with retries)
+       6. Any failure → restore backup, restart, re-check
+            rollback OK     → phase Failed (old certs back in place), retry next interval
+            rollback failed → phase Critical, critical alert, no more retries
+```
 
-## Rollback strategy
+### Node phases
 
-On any failure — write error, pod restart failure, or health check failure — cert-rotator performs a full cluster rollback:
-
-- All nodes that were renewed are rolled back in reverse order
-- Rollback restores cert backup, restarts static pods with old certs, and health checks each node
-- If rollback itself fails: a P0 critical alert fires unconditionally via both SMTP and Slack
-- State is persisted throughout — if cert-rotator crashes mid-rollback, it resumes on restart
-
-## Package structure
-
-cert-rotator/
-├── cmd/main.go              # entry point, controller-runtime manager setup
-├── api/v1alpha1/            # CertRotationConfig CRD types + deepcopy
-├── internal/controller/     # reconciler (Reconcile loop, status patching)
-├── pkg/
-│   ├── detector/            # cert expiry detection via crypto/x509
-│   ├── generator/           # RSA key generation, x509 template builder
-│   ├── signer/              # CA signing with correct CA routing per cert
-│   ├── backup/              # file-level cert backup and restore
-│   ├── writer/              # PEM file writer with correct permissions
-│   ├── kubeconfig/          # kubeconfig regeneration
-│   ├── podrestart/          # static pod manifest cycling
-│   ├── healthcheck/         # TCP + HTTPS health probes
-│   ├── rollback/            # full cluster rollback orchestration
-│   └── notifier/            # SMTP + Slack webhook notifications
-├── config/config.go         # configuration
-└── state/state.go           # state persistence and crash recovery
+```text
+Idle → Detecting → Renewing → Idle
+                       │
+                       └─ failure → RollingBack ─┬─ success → Failed   (retried next interval)
+                                                 └─ failure → Critical (manual intervention)
+```
 
 ## Configuration
 
-| Parameter | Default | Description |
+All settings live in the `CertRotationConfig` spec.
+
+| Field | Default | Description |
 |---|---|---|
-| `renewal_threshold_days` | `30` | Days before expiry to trigger renewal |
-| `check_interval_hours` | `24` | How often the reconciliation loop runs |
-| `backup_dir` | `/var/lib/cert-rotator/backups/` | Where cert backups are stored |
-| `state_file` | `/var/lib/cert-rotator/state.json` | Persisted state path |
-| `dry_run` | `false` | Log what would happen without executing |
-| `smtp_enabled` | `false` | Enable SMTP notifications |
-| `slack_webhook_enabled` | `false` | Enable Slack webhook notifications |
+| `thresholdDays` | `30` | Renew when a cert has this many days or fewer left (1–365) |
+| `checkIntervalHours` | `24` | How often each node re-checks (1–168) |
+| `dryRun` | `false` | Detect and back up only; no writes or restarts |
+| `backupDir` | `/var/lib/cert-rotator/backups` | Where backups are stored on the node |
+| `pkiDir` | `/etc/kubernetes/pki` | kubeadm PKI directory |
+| `kubeconfigDir` | `/etc/kubernetes` | Directory holding `admin.conf` and the other kubeconfigs |
+| `manifestsDir` | `/etc/kubernetes/manifests` | Static pod manifests |
+| `healthCheckTimeoutSeconds` | `30` | Timeout per health probe |
+| `healthCheckMaxAttempts` | `10` | Health-check retries after a restart |
+| `notifications.smtp.enabled` / `.secretRef` | `false` | SMTP notifications (see Limitations) |
+| `notifications.slack.enabled` / `.secretRef` | `false` | Slack webhook notifications (see Limitations) |
 
 ## Installation
 
@@ -140,33 +132,55 @@ helm install cert-rotator ./helm/cert-rotator \
   --namespace cert-rotator --create-namespace
 ```
 
-Then apply a `CertRotationConfig` CR (see example above) to activate rotation.
+The chart uses the image `ktejeswar21/cert-rotator:0.4.0-app` by default; override it with `image.repository` and `image.tag`. Then apply a `CertRotationConfig` (see the example above), start with `dryRun: true`, and check `kubectl describe certrotationconfig default`.
 
-## Building
+## Limitations and roadmap
+
+These are known gaps, listed so you know them before you run it:
+
+- **No cross-node coordination yet.** Each node renews independently, offset only by a 0–2 minute jitter. On an HA cluster, more than one control-plane node may renew and restart its static pods at around the same time. *Planned:* a Kubernetes `Lease` so only one node renews at a time, with a health gate before the next one starts.
+- **Rollback is per node.** A failure on one node doesn't roll back nodes that have already renewed successfully.
+- **Notifications aren't fully wired.** `enabled` is read, but SMTP and Slack credentials from `secretRef` aren't loaded into the notifier yet.
+- **`backupRetentionDays` isn't enforced yet.** Old backups aren't pruned automatically.
+- **CA rotation is out of scope.**
+
+## Building and testing
+
 ```bash
 go build ./...
-```
-
-## Testing
-```bash
 go test ./...
+docker build -t <your-registry>/cert-rotator:<tag> .
 ```
 
-## State machine
-IDLE → DETECTING → RENEWING_N1 → RENEWING_N2 → RENEWING_N3 → NOTIFYING → IDLE
-↓               ↓               ↓
-ROLLBACK_N1    ROLLBACK_N2    ROLLBACK_N3
-↑               ↑               ↑
-(reverse order on any failure)
+## Package structure
 
-State is persisted to `state.json` after every transition. On restart, cert-rotator reads state and completes any in-progress rollback before entering IDLE.
+```text
+cert-rotator/
+├── cmd/main.go              # entry point, controller-runtime manager setup
+├── api/v1alpha1/            # CertRotationConfig CRD types + deepcopy
+├── internal/controller/     # reconciler: detect → renew → health check → rollback, status patching
+├── pkg/
+│   ├── detector/            # cert expiry detection via crypto/x509
+│   ├── generator/           # RSA key generation, x509 template builder
+│   ├── signer/              # CA signing, routing each cert to the right CA
+│   ├── backup/              # file-level cert backup and restore
+│   ├── writer/              # PEM writer with correct file permissions
+│   ├── kubeconfig/          # kubeconfig regeneration
+│   ├── podrestart/          # static pod restarts via manifest annotation
+│   ├── healthcheck/         # TCP + HTTPS probes for etcd and the control plane
+│   ├── rollback/            # restore from backup and verify
+│   ├── notifier/            # SMTP + Slack webhook notifications
+│   └── logger/              # structured logging
+├── config/config.go         # environment-based config helpers
+├── state/state.go           # file-based state helpers (the controller keeps its state in the CR status)
+└── helm/cert-rotator/       # Helm chart: CRD, DaemonSet, RBAC
+```
 
 ## Requirements
 
-- Go 1.21+
-- Access to `/etc/kubernetes/pki/` on each control plane node
-- Port 443 connectivity between controller and control plane nodes
-- CA key material present at standard kubeadm paths
+- A kubeadm-provisioned cluster (standard PKI layout under `/etc/kubernetes`)
+- Go 1.21+ to build from source
+- Control-plane nodes that allow the DaemonSet's `hostPath` mounts
 
 ## License
 
